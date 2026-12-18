@@ -756,7 +756,7 @@ def analyze_code(text: str, max_examples: int) -> tuple[dict[str, float], list[P
         if re.search(r"\b(?:Initialize|Create|Define|Configure|Iterate|Return|Check if|Helper function to)\s+the\b", ln, re.IGNORECASE)
     ]
     generic_ids = re.findall(r"\b(?:data|result|item|temp|flag|manager|payload)\b", text)
-    try_blocks = re.findall(r"\b(?:try\s*:|try\s*\{)\b", text)
+    try_blocks = re.findall(r"\btry\s*(?::|\{)", text)
 
     hits: list[PatternHit] = []
     subscores: dict[str, float] = {
@@ -813,32 +813,12 @@ def analyze_metadata(metadata: dict[str, str]) -> tuple[float, list[PatternHit]]
     return score, hits
 
 
-def calibrate_score(subscores: dict[str, float], active_categories: int, meta_score: float) -> tuple[int, str]:
-    """Compute bounded heuristic score (0-100) requiring multi-category clustering for High."""
-    raw = sum(subscores.values()) + meta_score
-    if active_categories <= 1 and raw > 24:
-        raw = 24.0
-    elif active_categories >= 3:
-        raw += min(12.0, (active_categories - 2) * 4.0)
-
-    score = int(round(max(0.0, min(100.0, raw))))
-    if score >= 75:
-        band = "Very High"
-    elif score >= 50:
-        band = "High"
-    elif score >= 25:
-        band = "Moderate (Mixed / Possibly AI-Edited)"
-    else:
-        band = "Low"
-    return score, band
-
-
 def format_markdown(report: dict[str, object]) -> str:
     """Render a concise, structured Markdown report."""
     lines = [
         f"## AI Writing Pattern Scan ({report['mode']} mode)",
-        f"- **Heuristic Score:** {report['score']}/100 ({report['likelihood_band']})",
-        f"- **Active Signal Categories:** {report['active_categories']}",
+        f"- **Status:** {report['status']}",
+        "- **Interpretation:** Observations only; these patterns do not establish authorship or an AI-use probability.",
     ]
     geo = report["geometry"]
     lines.append(
@@ -858,10 +838,6 @@ def format_markdown(report: dict[str, object]) -> str:
         meta_str = ", ".join(f"{k}={v}" for k, v in report["metadata"].items())
         lines.append(f"- **Document Metadata:** {meta_str}")
 
-    lines.append("\n### Sub-Scores")
-    for k, v in report["subscores"].items():
-        lines.append(f"- `{k}`: {v:.1f}")
-
     hits = report["hits"]
     if hits:
         lines.append("\n### Detected Pattern Evidence")
@@ -869,7 +845,7 @@ def format_markdown(report: dict[str, object]) -> str:
             ex = f" — Examples: `{' | '.join(h['examples'])}`" if h["examples"] else ""
             lines.append(f"- **[{h['category']}]** {h['label']} (count={h['count']}){ex}")
     else:
-        lines.append("\n### Detected Pattern Evidence\n- No notable AI pattern clusters detected.")
+        lines.append("\n### Detected Pattern Evidence\n- No patterns detected in the extracted text.")
 
     return "\n".join(lines)
 
@@ -883,6 +859,8 @@ def main() -> int:
     parser.add_argument("--max-examples", type=int, default=5, help="Max example snippets per matched pattern")
     parser.add_argument("--no-external-dicts", action="store_true", help="Disable loading 50k+ dictionaries from resources/")
     args = parser.parse_args()
+    if args.max_examples < 0:
+        parser.error("--max-examples must be non-negative")
 
     try:
         text, mode, metadata, notes = load_input(args.target, args.text, args.mode)
@@ -893,12 +871,16 @@ def main() -> int:
     if args.no_external_dicts or mode == "code":
         dicts = ExternalDictionaries()
     else:
-        dicts = load_external_dictionaries()
+        try:
+            dicts = load_external_dictionaries()
+        except (OSError, ValueError, TypeError, KeyError, IndexError, ZeroDivisionError) as exc:
+            print(f"Error loading dictionaries: {exc}. Use --no-external-dicts to scan without them.", file=sys.stderr)
+            return 1
         notes.extend(dicts.notes)
 
     geo = compute_geometry(text)
-    if int(geo["word_count"]) == 0 and not metadata:
-        notes.append("Empty text input; nothing to score.")
+    if int(geo["word_count"]) == 0:
+        notes.append("Insufficient text: no words were extracted. Provide readable text or OCR the document.")
     elif 0 < int(geo["word_count"]) < 80:
         notes.append("Short sample (< 80 words): statistical burstiness and density signals have low reliability.")
 
@@ -907,10 +889,8 @@ def main() -> int:
     else:
         subscores, hits = analyze_prose(text, mode, args.max_examples, geo, dicts)
 
-    meta_score, meta_hits = analyze_metadata(metadata)
+    _, meta_hits = analyze_metadata(metadata)
     hits.extend(meta_hits)
-    active_categories = sum(1 for v in subscores.values() if v >= 3.0) + (1 if meta_score > 0 else 0)
-    score, band = calibrate_score(subscores, active_categories, meta_score)
 
     builtin_rules_count = (
         sum(len(v) for v in EXCESS_VOCAB.values())
@@ -922,9 +902,8 @@ def main() -> int:
 
     report = {
         "mode": mode,
-        "score": score,
-        "likelihood_band": band,
-        "active_categories": active_categories,
+        "status": "ok" if int(geo["word_count"]) else "insufficient_text",
+        "interpretation": "Observations only; no authorship determination or AI-use probability is provided.",
         "geometry": geo,
         "dictionary_stats": {
             "external_loaded": dicts.loaded,
@@ -933,7 +912,6 @@ def main() -> int:
             "datasets": dicts.dataset_counts,
             "builtin_rules_count": builtin_rules_count,
         },
-        "subscores": {k: round(v, 2) for k, v in subscores.items()},
         "metadata": metadata,
         "hits": [asdict(h) for h in hits],
         "notes": notes,
@@ -943,7 +921,7 @@ def main() -> int:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
         print(format_markdown(report))
-    return 0
+    return 0 if report["status"] == "ok" else 2
 
 
 if __name__ == "__main__":
