@@ -1,7 +1,7 @@
 ---
 name: ai-writing-detector
 description: >-
-  Detects AI-generated or AI-edited writing patterns across documents, essays,
+  Identifies writing patterns sometimes associated with AI-generated or AI-edited text across documents, essays,
   articles, academic papers, emails, resumes, creative fiction, and source code.
   Use whenever the user asks to check, audit, score, or detect whether text or
   a file was written by AI, or to identify specific AI writing tells and artifacts.
@@ -11,7 +11,7 @@ description: >-
 
 Audit text, documents, and code for statistical, lexical, rhetorical, structural, character-level, and metadata patterns associated with LLM-generated or AI-edited content.
 
-> **Core Principle:** No single word, dash, or metric proves AI authorship on its own. Reliable detection depends on **pattern clustering across multiple categories**, combined with qualitative verification of tone, citations, and provenance.
+> **Core Principle:** No single word, dash, or metric proves AI authorship on its own. Even clusters of patterns cannot establish AI authorship. The scanner is not validated as an authorship detector; use observations for editing and seek independent provenance where appropriate.
 
 ## Resources
 
@@ -23,7 +23,7 @@ Audit text, documents, and code for statistical, lexical, rhetorical, structural
 ## Workflow
 
 ### 1. Collect Input & Context
-Identify what is being evaluated and gather context before scoring:
+Identify what is being evaluated and gather context before scanning:
 - **Target:** Pasted text or file path(s) (`.txt`, `.md`, `.docx`, `.pdf`, or source code).
 - **Genre / Mode:** `prose`, `academic`, `creative`, `code`, or `auto`.
 - **Baseline (optional):** Ask for or inspect any known human-written sample by the same author to detect abrupt tone, vocabulary, or formatting shifts.
@@ -56,14 +56,8 @@ Read [pattern-catalog.md](./references/pattern-catalog.md) for detailed definiti
    - *Code:* Look for textbook-verbose comments on trivial lines, generic variable names (`data`, `result`, `temp`), and overly defensive boilerplate.
    - *Resumes/Emails:* Look for baseline voice shifts or symmetrical 3-bullet structures across every entry.
 
-### 4. Calibrate Verdict & Report
-Synthesize the scanner output and qualitative audit into a structured report:
-- **Overall Likelihood Band & Heuristic Score (0–100):**
-  - `0–24`: **Low** (few or isolated signals; consistent with human writing)
-  - `25–49`: **Moderate** (mixed signals; possibly AI-edited, templated, or formal human prose)
-  - `50–74`: **High** (strong multi-category clustering of AI tells)
-  - `75–100`: **Very High** (dense multi-category clustering and/or explicit chatbot/metadata artifacts)
-- **Category Breakdown Table:** Summarize findings across Vocabulary, Rhetoric/Syntax, Tone/Framing, Formatting/Artifacts, Statistical Burstiness, External Statistical Dictionaries, and Unicode/Metadata/Domain tells.
-- **Concrete Evidence:** Quote exact matched phrases, line/sentence locations, hidden codepoints, or metadata fields.
-- **False-Positive Caveats:** Explicitly note non-AI explanations where applicable (e.g., ESL formal phrasing, corporate templates, short sample size under 80 words, or academic style guides).
-- **Recommended Next Steps:** Suggest concrete verification (checking citations, Google Docs/Word revision history, or comparing against an author baseline) or offer to rewrite flagged patterns into natural human prose if requested.
+### 4. Report Observations
+- Report concrete matches and their context, not a likelihood, probability, score, or authorship verdict. Multiple matching patterns do not prove AI use.
+- Explain plausible non-AI causes, including genre, accessibility, author background, templates, and ordinary document software.
+- If the scanner reports `insufficient_text`, ask for readable text or an OCR version; metadata alone is not a text analysis.
+- Suggest independent evidence such as document history or author-provided context where appropriate. Do not use the tool as the sole basis for consequential decisions.
