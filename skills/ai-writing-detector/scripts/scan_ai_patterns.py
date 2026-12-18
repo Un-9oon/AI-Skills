@@ -11,11 +11,13 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 import xml.etree.ElementTree as ET
+from html.parser import HTMLParser
 
 
 RESOURCES_DIR = Path(__file__).resolve().parent.parent / "resources"
@@ -386,6 +388,118 @@ def load_docx(path: Path) -> tuple[str, dict[str, str], list[str]]:
     return "\n\n".join(paragraphs), metadata, notes
 
 
+class VisibleHTML(HTMLParser):
+    """Extract visible HTML text without scripts, styles, or markup."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.hidden = 0
+        self.parts = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in {"script", "style", "noscript", "template", "head"}:
+            self.hidden += 1
+        elif not self.hidden and tag in {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6"}:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in {"script", "style", "noscript", "template", "head"} and self.hidden:
+            self.hidden -= 1
+        elif not self.hidden and tag in {"p", "div", "li", "tr"}:
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.parts.append(data)
+
+
+def html_text(text: str) -> str:
+    parser = VisibleHTML()
+    parser.feed(text)
+    parser.close()
+    return "".join(parser.parts)
+
+
+def ocr_image(path: Path) -> tuple[str, list[str]]:
+    exe = shutil.which("tesseract")
+    if not exe:
+        return "", ["OCR requires Tesseract; install it and retry."]
+    try:
+        proc = subprocess.run([exe, str(path), "stdout"], capture_output=True, text=True, timeout=120, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return "", [f"OCR failed: {exc}"]
+    if proc.returncode:
+        return "", [f"OCR failed: {proc.stderr.strip()[:300]}"]
+    return proc.stdout, ["Text was extracted with OCR; verify recognition and reading order."]
+
+
+def load_archive_text(path: Path) -> tuple[str, list[str]]:
+    """Extract text from common zipped Office, OpenDocument, and EPUB files."""
+    ext = path.suffix.lower()
+    parts = []
+    with zipfile.ZipFile(path) as archive:
+        names = archive.namelist()
+        if ext == ".pptx":
+            names = sorted((n for n in names if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)),
+                           key=lambda n: int(re.search(r"slide(\d+)\.xml", n).group(1)))
+        elif ext in {".odt", ".ods", ".odp"}:
+            names = ["content.xml"]
+        else:
+            names = [n for n in names if n.lower().endswith((".html", ".htm", ".xhtml"))]
+        if not names:
+            raise ValueError("No supported text content found in archive")
+        for name in names:
+            info = archive.getinfo(name)
+            if info.file_size > 20_000_000:
+                raise ValueError(f"Archive member too large: {name}")
+            raw = archive.read(name)
+            if ext == ".epub":
+                parts.append(html_text(raw.decode("utf-8", errors="replace")))
+            else:
+                root = ET.fromstring(raw)
+                if ext == ".pptx":
+                    parts.extend(e.text for e in root.iter() if e.tag.endswith("}t") and e.text)
+                else:
+                    parts.extend("".join(e.itertext()) for e in root.iter() if e.tag.endswith("}p"))
+    return "\n".join(parts), ["Extracted text only; images, layout and some embedded content are not included."]
+
+
+def load_xlsx(path: Path) -> tuple[str, list[str]]:
+    try:
+        import openpyxl
+    except ImportError as exc:
+        raise ValueError("XLSX requires openpyxl: install it with pip install openpyxl") from exc
+    workbook = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    try:
+        parts = [str(value) for sheet in workbook for row in sheet.iter_rows(values_only=True)
+                 for value in row if value is not None]
+    finally:
+        workbook.close()
+    return "\n".join(parts), ["Spreadsheet cell values only; formulas without cached values, images and charts may be omitted."]
+
+
+def load_legacy_office(path: Path) -> tuple[str, list[str]]:
+    executable = shutil.which("libreoffice") or shutil.which("soffice")
+    if not executable:
+        raise ValueError(f"{path.suffix} requires LibreOffice; install it or convert the file to a modern format")
+    target = {".doc": "docx", ".xls": "xlsx", ".ppt": "pptx", ".rtf": "docx"}[path.suffix.lower()]
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "out"
+        out.mkdir()
+        profile = (Path(tmp) / "profile").as_uri()
+        result = subprocess.run([executable, f"-env:UserInstallation={profile}", "--headless", "--convert-to", target,
+                                 "--outdir", str(out), str(path.resolve())], capture_output=True, text=True, timeout=120, check=False)
+        converted = out / (path.stem + "." + target)
+        if result.returncode or not converted.is_file():
+            raise ValueError("LibreOffice could not convert the document")
+        if target == "docx":
+            text, _, notes = load_docx(converted)
+        elif target == "xlsx":
+            text, notes = load_xlsx(converted)
+        else:
+            text, notes = load_archive_text(converted)
+        return text, ["Converted from a legacy format with LibreOffice; conversion may omit content."] + notes
+
+
 def load_pdf(path: Path) -> tuple[str, dict[str, str], list[str]]:
     """Extract PDF metadata from raw bytes and body text via pdftotext if available."""
     notes: list[str] = []
@@ -415,6 +529,28 @@ def load_pdf(path: Path) -> tuple[str, dict[str, str], list[str]]:
             notes.append(f"pdftotext execution failed: {exc}")
     else:
         notes.append("pdftotext not installed; analyzed PDF metadata only (paste text to scan prose).")
+    if not text.strip() and shutil.which("pdftoppm") and shutil.which("tesseract"):
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                prefix = str(Path(tmp) / "page")
+                proc = subprocess.run([shutil.which("pdftoppm"), "-f", "1", "-l", "20", "-r", "150", "-png", str(path), prefix],
+                                      capture_output=True, timeout=120, check=False)
+                if proc.returncode == 0:
+                    pages = sorted(Path(tmp).glob("page-*.png"), key=lambda p: int(p.stem.split("-")[-1]))
+                    pieces = []
+                    for page in pages:
+                        page_text, page_notes = ocr_image(page)
+                        pieces.append(page_text)
+                        if not page_text.strip():
+                            notes.extend(page_notes)
+                    text = "\n".join(pieces)
+                    notes.append("PDF OCR fallback processes at most the first 20 pages; verify text and reading order.")
+                else:
+                    notes.append("PDF rasterization failed; no OCR text was extracted.")
+        except (OSError, subprocess.SubprocessError) as exc:
+            notes.append(f"PDF OCR failed: {exc}")
+    elif not text.strip():
+        notes.append("Image-only PDFs require pdftoppm and Tesseract for OCR.")
     return text, metadata, notes
 
 
@@ -445,7 +581,23 @@ def load_input(target: str | None, inline_text: str | None, requested_mode: str)
     if ext == ".pdf":
         text, meta, notes = load_pdf(path)
         return text, mode, meta, notes
-
+    if ext in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}:
+        text, notes = ocr_image(path)
+        return text, mode, {}, notes
+    if ext in {".html", ".htm", ".xhtml"}:
+        return html_text(path.read_text(encoding="utf-8", errors="replace")), mode, {}, ["Extracted visible HTML text; CSS-driven visibility and dynamically rendered content are not evaluated."]
+    if ext in {".pptx", ".odt", ".ods", ".odp", ".epub"}:
+        text, notes = load_archive_text(path)
+        return text, mode, {}, notes
+    if ext == ".xlsx":
+        text, notes = load_xlsx(path)
+        return text, mode, {}, notes
+    if ext in {".doc", ".xls", ".ppt", ".rtf"}:
+        text, notes = load_legacy_office(path)
+        return text, mode, {}, notes
+    text_extensions = CODE_EXTENSIONS | {".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".yaml", ".yml", ".rst", ".log", ".tex", ".xml"}
+    if ext not in text_extensions:
+        raise ValueError(f"Unsupported format {ext or '(no extension)'}; convert to a supported format or pass extracted text via stdin.")
     return path.read_text(encoding="utf-8", errors="replace"), mode, {}, []
 
 
