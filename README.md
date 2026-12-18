@@ -26,7 +26,7 @@ The scanner reports stylistic observations, not an authorship verdict or probabi
 
 ## Direct CLI Usage (`ai-writing-detector`)
 
-Requires Python 3 (zero third-party dependencies):
+Requires Python 3. The core text scanner uses the standard library; some formats require optional tools listed below.
 
 ```bash
 # Scan a file (.txt, .md, .docx, .pdf, or source code)
@@ -38,6 +38,17 @@ python3 skills/ai-writing-detector/scripts/scan_ai_patterns.py paper.txt --mode 
 # Pipe text via stdin
 cat draft.txt | python3 skills/ai-writing-detector/scripts/scan_ai_patterns.py -
 ```
+
+### Supported inputs and optional dependencies
+
+- Text, Markdown, CSV, TSV, JSON, XML, YAML, LaTeX and source code: read as text. HTML files: extract text with the standard-library HTML parser, ignoring scripts and styles; JavaScript-rendered pages and CSS visibility are not evaluated. Save a webpage locally before scanning.
+- DOCX: paragraph text from the document XML. PPTX: slide text. ODT, ODS, ODP and EPUB: text from their content archives. Images and some embedded objects are not read.
+- XLSX: cell values using `pip install openpyxl`. Formula cells without cached results, charts and images may be omitted.
+- PDF: `pdftotext` from Poppler extracts the text layer. If none is found, `pdftoppm` (Poppler) and Tesseract OCR can process up to the first 20 pages. A PDF with some extracted text will not have its image-only pages OCRed.
+- PNG, JPEG, TIFF, BMP and WebP: Tesseract OCR. OCR quality, language packs and reading order depend on the installation and image. Tesseract uses its default language configuration.
+- DOC, XLS, PPT and RTF: LibreOffice converts to modern formats in a temporary directory; XLS also needs openpyxl.
+
+Unknown formats produce an error instead of interpreting binary bytes as writing. Password-protected files, audio, video, embedded images, complex layouts and formats outside this list are not generally supported. Conversion and OCR may omit text; review extracted evidence. For an unsupported format, extract text with a suitable tool and pipe it to the scanner.
 
 ### Refreshing Upstream Dictionaries
 
