@@ -1,0 +1,14 @@
+interface:
+  display_name: AI Writing Pattern Audit
+  short_description: Check formulaic writing with examples and context
+  default_prompt: Use $ai-writing-detector to review this draft for repetitive
+    phrasing and show where it affects clarity.
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true

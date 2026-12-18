@@ -12,3 +12,7 @@ All datasets in `resources/` are downloaded directly from public research and op
 | `slop_score_words.json` | `sam-paech/slop-score` | `https://raw.githubusercontent.com/sam-paech/slop-score/main/data/slop_list.json` | JSON list of `[word]` | 1,648 creative/prose slop words (EQ-Bench slop-score baseline) |
 | `slop_score_bigrams.json` | `sam-paech/slop-score` | `https://raw.githubusercontent.com/sam-paech/slop-score/main/data/slop_list_bigrams.json` | JSON list of `[bigram]` | 200 stopword-stripped overrepresented bigrams |
 | `slop_score_trigrams.json` | `sam-paech/slop-score` | `https://raw.githubusercontent.com/sam-paech/slop-score/main/data/slop_list_trigrams.json` | JSON list of `[trigram]` | 430 stopword-stripped overrepresented trigrams |
+
+## Additional editorial resources
+
+The locally authored discourse.json contains illustrative Urdu and Roman Urdu phrases. These are uncalibrated editorial prompts. The upstream updater preserves this file. The offline verification command compares nine local data files with checksums.json. A match verifies consistency with the snapshot only. The manifest is regenerated on an explicit update. Check source changes and run the full regression suite before adopting refreshed lists.

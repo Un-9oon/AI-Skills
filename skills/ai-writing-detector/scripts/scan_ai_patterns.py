@@ -4,6 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import ast
+import io
+import tokenize
+import codecs
 import csv
 import json
 import math
@@ -11,14 +15,21 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 import xml.etree.ElementTree as ET
+from html.parser import HTMLParser
 
 
 RESOURCES_DIR = Path(__file__).resolve().parent.parent / "resources"
+MAX_INPUT_BYTES = 50_000_000
+MAX_ARCHIVE_BYTES = 100_000_000
+MAX_MEMBER_BYTES = 20_000_000
+MAX_TEXT_CHARS = 2_000_000
+EXPECTED_DICTIONARIES = {"kobak_excess_words.csv", "antislop_core.json", "antislop_full.json", "slop_words_2025.json", "slop_phrases_2025.json", "slop_score_words.json", "slop_score_bigrams.json", "slop_score_trigrams.json"}
 
 CODE_EXTENSIONS = {
     ".py", ".js", ".ts", ".tsx", ".jsx", ".java", ".go",
@@ -110,13 +121,13 @@ RHETORIC_PATTERNS: list[tuple[str, str, re.Pattern[str]]] = [
         "negative_parallelism",
         "Negative parallelism ('not just X, but Y' / 'not only ... but also')",
         re.compile(
-            r"\b(?:is|are|was|were|it's|it is|not)\s+(?:not\s+(?:just|merely|only)\b[^.!?\n]{1,90}\b(?:but|it's|it is|rather|;)|not\s+only\b[^.!?\n]{1,90}\bbut\s+also\b)",
+            r"\bnot[ \t]+(?:just|only|merely)\b[^.!?\n\f]{1,90}\b(?:but|rather)\b",
             re.IGNORECASE,
         ),
     ),
     (
         "superficial_ing",
-        "Superficial '-ing' participial commentary",
+        "'-ing' participial commentary",
         re.compile(
             r",\s+(?:highlighting|underscoring|illustrating|fostering|ensuring|reflecting|showcasing|demonstrating|signaling)\b[^.!?\n]{0,80}",
             re.IGNORECASE,
@@ -132,15 +143,15 @@ RHETORIC_PATTERNS: list[tuple[str, str, re.Pattern[str]]] = [
     ),
     (
         "false_range",
-        "Potential false range ('from X to Y')",
+        "Range construction ('from X to Y')",
         re.compile(
-            r"\bfrom\s+[a-z][a-z\s-]{2,28}\s+to\s+[a-z][a-z\s-]{2,28}\b",
+            r"\bfrom\s+[a-z][a-z \t-]{2,28}\s+to\s+[a-z][a-z \t-]{2,28}\b",
             re.IGNORECASE,
         ),
     ),
     (
         "formulaic_framing",
-        "Formulaic AI opener or closer",
+        "Formulaic opener or closer",
         re.compile(
             r"(?:\bin today's (?:rapidly evolving|fast-paced|digital|modern)\b|\bin a world where\b|\blet's (?:dive in|unpack this)\b|\bchallenges and future\b|\bwill undoubtedly remain\b|\bin conclusion\b)",
             re.IGNORECASE,
@@ -156,7 +167,7 @@ RHETORIC_PATTERNS: list[tuple[str, str, re.Pattern[str]]] = [
     ),
     (
         "vague_attribution",
-        "Vague attribution / weasel words",
+        "Attribution to check in context",
         re.compile(
             r"\b(?:experts|observers|critics|analysts|scholars)\s+(?:argue|note|point out|suggest|emphasize)\b|\bindustry reports\b",
             re.IGNORECASE,
@@ -180,17 +191,13 @@ RHETORIC_PATTERNS: list[tuple[str, str, re.Pattern[str]]] = [
     ),
 ]
 
-CREATIVE_PROMPTONYMS = re.compile(
-    r"\b(?:Elara|Elena\s+Vance|Elena\s+Voss|Lyra|Elias\s+Vance|Cassian|Alistair|Aris|Marcus\s+Chen|Sarah\s+Chen|Vance|Voss|Thorne|Krell|Stryker)\b"
-)
-
 CREATIVE_CLICHES = re.compile(
     r"(?:\bneon-(?:lit|drenched)\b|\bbarely above a whisper\b|\bwhispers? of\b|\bshiver down (?:my|his|her|their) spine\b|\bpang in (?:my|his|her|their) chest\b|\bheart racing against\b|\bon the verge of a (?:major )?breakthrough\b)",
     re.IGNORECASE,
 )
 
 CHATBOT_LEFTOVERS = re.compile(
-    r"(?:^\s*(?:Certainly!|Great question!|Sure,|Of course!)|I hope this helps!?|\bAs an AI(?: language model)?\b|\bAs a large language model\b|Here is the [^\n]{1,50} you requested)",
+    r"(?:^[ \t]*(?:Certainly!|Great question!|Sure,|Of course!)|I hope this helps!?|\bAs an AI(?: language model)?\b|\bAs a large language model\b|Here is the [^\n]{1,50} you requested)",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -203,7 +210,7 @@ HIDDEN_UNICODE: dict[str, str] = {
     "\ufeff": "U+FEFF (Byte Order Mark / ZWNBSP)",
 }
 
-SUSPICIOUS_PDF_GENERATORS = (
+DOCUMENT_TOOLS = (
     "reportlab", "pyfpdf", "skia/pdf", "openai", "langchain", "wkhtmltopdf"
 )
 
@@ -216,6 +223,7 @@ class PatternHit:
     label: str
     count: int
     examples: list[str] = field(default_factory=list)
+    spans: list[tuple[int, int]] = field(default_factory=list)
 
 
 @dataclass
@@ -252,6 +260,10 @@ def load_external_dictionaries(resources_dir: Path = RESOURCES_DIR) -> ExternalD
     if not resources_dir.is_dir():
         dicts.notes.append(f"External resources directory not found at {resources_dir}; using built-in rules only.")
         return dicts
+
+    missing = sorted(name for name in EXPECTED_DICTIONARIES if not (resources_dir / name).is_file())
+    if missing:
+        dicts.notes.append("Missing dictionaries; results are incomplete: " + ", ".join(missing))
 
     unique_keys: set[str] = set()
 
@@ -353,11 +365,20 @@ def load_external_dictionaries(resources_dir: Path = RESOURCES_DIR) -> ExternalD
     return dicts
 
 
-def _snippet(text: str, start: int, end: int, radius: int = 28) -> str:
-    lo = max(0, start - radius)
-    hi = min(len(text), end + radius)
-    raw = text[lo:hi].replace("\n", " ").strip()
-    return ("..." if lo > 0 else "") + raw + ("..." if hi < len(text) else "")
+def read_text_file(path):
+    raw = path.read_bytes()
+    encoding = "utf-8-sig"
+    if raw.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        encoding = "utf-32"
+    elif raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        encoding = "utf-16"
+    try:
+        result = raw.decode(encoding)
+    except UnicodeError as exc:
+        raise ValueError("Cannot decode text. Convert to UTF-8 or use a Unicode BOM.") from exc
+    if "\x00" in result:
+        raise ValueError("Binary or ambiguous text. Convert to UTF-8.")
+    return result.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def load_docx(path: Path) -> tuple[str, dict[str, str], list[str]]:
@@ -367,8 +388,13 @@ def load_docx(path: Path) -> tuple[str, dict[str, str], list[str]]:
     paragraphs: list[str] = []
     try:
         with zipfile.ZipFile(path, "r") as zf:
-            if "word/document.xml" in zf.namelist():
-                root = ET.fromstring(zf.read("word/document.xml"))
+            check_archive_limits(zf)
+            names = zf.namelist()
+            if "word/document.xml" not in names:
+                raise ValueError("DOCX is missing its main document")
+            parts = ["word/document.xml"] + sorted(n for n in names if re.fullmatch(r"word/(?:header\d+|footer\d+|footnotes|endnotes|comments)\.xml", n))
+            for part in parts:
+                root = ET.fromstring(zf.read(part))
                 for p in root.iter():
                     if p.tag.endswith("}p"):
                         chunks = [t.text for t in p.iter() if t.tag.endswith("}t") and t.text]
@@ -382,11 +408,154 @@ def load_docx(path: Path) -> tuple[str, dict[str, str], list[str]]:
                         if tag in {"creator", "lastModifiedBy", "created", "modified", "Application"} and elem.text:
                             metadata[tag] = elem.text.strip()
     except (zipfile.BadZipFile, ET.ParseError) as exc:
-        notes.append(f"Failed to parse DOCX cleanly: {exc}")
+        raise ValueError(f"Failed to parse DOCX: {exc}") from exc
+    notes.append("DOCX body, headers, footers, notes and comments extracted where present; text boxes, images, layout and other embedded content may be omitted. Comments may be from a different author.")
     return "\n\n".join(paragraphs), metadata, notes
 
 
-def load_pdf(path: Path) -> tuple[str, dict[str, str], list[str]]:
+def check_archive_limits(archive: zipfile.ZipFile) -> None:
+    infos = archive.infolist()
+    if len(infos) > 10000 or sum(i.file_size for i in infos) > MAX_ARCHIVE_BYTES:
+        raise ValueError("Archive exceeds extraction limits")
+    if any(i.file_size > MAX_MEMBER_BYTES for i in infos):
+        raise ValueError("Archive member exceeds extraction limit")
+
+
+class VisibleHTML(HTMLParser):
+    """Extract visible HTML text without scripts, styles, or markup."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.hidden = 0
+        self.parts = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in {"script", "style", "noscript", "template", "head"}:
+            self.hidden += 1
+        elif not self.hidden and tag in {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6"}:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in {"script", "style", "noscript", "template", "head"} and self.hidden:
+            self.hidden -= 1
+        elif not self.hidden and tag in {"p", "div", "li", "tr"}:
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.parts.append(data)
+
+
+def html_text(text: str) -> str:
+    parser = VisibleHTML()
+    parser.feed(text)
+    parser.close()
+    return "".join(parser.parts)
+
+
+def ocr_image(path: Path, language: str = "eng") -> tuple[str, list[str]]:
+    exe = shutil.which("tesseract")
+    if not exe:
+        return "", ["OCR requires Tesseract; install it and retry."]
+    try:
+        proc = subprocess.run([exe, str(path), "stdout", "-l", language], capture_output=True, text=True, timeout=120, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return "", [f"OCR failed: {exc}"]
+    if proc.returncode:
+        return "", [f"OCR failed: {proc.stderr.strip()[:300]}"]
+    notes = ["Text was extracted with OCR. Verify recognition and reading order."]
+    if "Failed loading language" in proc.stderr or "Error opening data file" in proc.stderr:
+        notes.append("OCR language data unavailable for part of the requested languages. Verify coverage.")
+    return proc.stdout, notes
+
+
+def load_archive_text(path: Path) -> tuple[str, list[str]]:
+    """Extract text from common zipped Office, OpenDocument, and EPUB files."""
+    ext = path.suffix.lower()
+    parts = []
+    with zipfile.ZipFile(path) as archive:
+        check_archive_limits(archive)
+        names = archive.namelist()
+        if ext == ".pptx":
+            names = sorted((n for n in names if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)),
+                           key=lambda n: int(re.search(r"slide(\d+)\.xml", n).group(1)))
+            names += sorted((n for n in archive.namelist() if re.fullmatch(r"ppt/notesSlides/notesSlide\d+\.xml", n)),
+                            key=lambda n: int(re.search(r"notesSlide(\d+)\.xml", n).group(1)))
+        elif ext in {".odt", ".ods", ".odp"}:
+            names = ["content.xml"]
+        else:
+            names = [n for n in names if n.lower().endswith((".html", ".htm", ".xhtml"))]
+        if not names:
+            raise ValueError("No supported text content found in archive")
+        for name in names:
+            info = archive.getinfo(name)
+            if info.file_size > 20_000_000:
+                raise ValueError(f"Archive member too large: {name}")
+            raw = archive.read(name)
+            if ext == ".epub":
+                parts.append(html_text(raw.decode("utf-8", errors="replace")))
+            else:
+                root = ET.fromstring(raw)
+                if ext == ".pptx":
+                    parts.extend("".join(e.text or "" for e in p.iter() if e.tag.endswith("}t"))
+                                 for p in root.iter() if p.tag.endswith("}p"))
+                else:
+                    parts.extend("".join(e.itertext()) for e in root.iter() if e.tag.endswith("}p"))
+    return "\n".join(parts), ["Extracted text only; images, layout and some embedded content are not included. PPTX speaker notes may include placeholder or different-author text."] if ext == ".pptx" else ["Extracted text only; images, layout and some embedded content are not included."]
+
+
+def load_xlsx(path: Path) -> tuple[str, list[str]]:
+    try:
+        import openpyxl
+    except ImportError as exc:
+        raise ValueError("XLSX requires openpyxl: install it with pip install openpyxl") from exc
+    with zipfile.ZipFile(path) as archive:
+        check_archive_limits(archive)
+    workbook = openpyxl.load_workbook(path, read_only=True, data_only=True, keep_links=False)
+    try:
+        parts, cells, size = [], 0, 0
+        for sheet in workbook:
+            if (sheet.max_row or 0) * (sheet.max_column or 0) > 5_000_000:
+                raise ValueError("Spreadsheet range too large. Export relevant cells as CSV.")
+            for row in sheet.iter_rows(values_only=True):
+                cells += len(row)
+                if cells > 5_000_000:
+                    raise ValueError("Spreadsheet exceeds cell limit")
+                for value in row:
+                    if value is not None:
+                        piece = str(value)
+                        size += len(piece) + 1
+                        if size > MAX_TEXT_CHARS + 1:
+                            raise ValueError("Spreadsheet exceeds text limit")
+                        parts.append(piece)
+    finally:
+        workbook.close()
+    return "\n\n".join(parts), ["Spreadsheet cell values only; formulas without cached values, images and charts may be omitted."]
+
+
+def load_legacy_office(path: Path) -> tuple[str, list[str]]:
+    executable = shutil.which("libreoffice") or shutil.which("soffice")
+    if not executable:
+        raise ValueError(f"{path.suffix} requires LibreOffice; install it or convert the file to a modern format")
+    target = {".doc": "docx", ".xls": "xlsx", ".ppt": "pptx", ".rtf": "docx"}[path.suffix.lower()]
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "out"
+        out.mkdir()
+        profile = (Path(tmp) / "profile").as_uri()
+        result = subprocess.run([executable, f"-env:UserInstallation={profile}", "--headless", "--convert-to", target,
+                                 "--outdir", str(out), str(path.resolve())], capture_output=True, text=True, timeout=120, check=False)
+        converted = out / (path.stem + "." + target)
+        if result.returncode or not converted.is_file():
+            raise ValueError("LibreOffice could not convert the document")
+        if target == "docx":
+            text, _, notes = load_docx(converted)
+        elif target == "xlsx":
+            text, notes = load_xlsx(converted)
+        else:
+            text, notes = load_archive_text(converted)
+        return text, ["Converted from a legacy format with LibreOffice; conversion may omit content."] + notes
+
+
+def load_pdf(path: Path, ocr_language: str = "eng", max_ocr_pages: int = 20) -> tuple[str, dict[str, str], list[str]]:
     """Extract PDF metadata from raw bytes and body text via pdftotext if available."""
     notes: list[str] = []
     metadata: dict[str, str] = {}
@@ -414,11 +583,58 @@ def load_pdf(path: Path) -> tuple[str, dict[str, str], list[str]]:
         except (OSError, subprocess.SubprocessError) as exc:
             notes.append(f"pdftotext execution failed: {exc}")
     else:
-        notes.append("pdftotext not installed; analyzed PDF metadata only (paste text to scan prose).")
-    return text, metadata, notes
+        notes.append("pdftotext unavailable. Check OCR coverage.")
+    # Poppler separates pages with form feeds. OCR pages without a text layer,
+    # including blank-text pages in an otherwise searchable PDF.
+    pages_text = text.split("\f")
+    if pages_text and not pages_text[-1].strip():
+        pages_text.pop()
+    if not pages_text:
+        count = 1
+        if shutil.which("pdfinfo"):
+            try:
+                info = subprocess.run([shutil.which("pdfinfo"), str(path.resolve())], capture_output=True, text=True, timeout=15, check=False)
+                found = re.search(r"^Pages:\s+(\d+)", info.stdout, re.MULTILINE)
+                if found:
+                    count = min(int(found.group(1)), 10000)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if count == 1:
+            notes.append("Unable to establish PDF page count from extracted text; OCR coverage may be incomplete.")
+        pages_text = [""] * count
+    empty_pages = [i + 1 for i, page in enumerate(pages_text) if not page.strip()]
+    if empty_pages and shutil.which("pdftoppm") and shutil.which("tesseract"):
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                for number in empty_pages[:max_ocr_pages]:
+                    prefix = str(Path(tmp) / f"page{number}")
+                    proc = subprocess.run([shutil.which("pdftoppm"), "-f", str(number), "-l", str(number), "-singlefile", "-scale-to", "2400", "-png", str(path.resolve()), prefix],
+                                          capture_output=True, timeout=120, check=False)
+                    image = Path(prefix + ".png")
+                    if proc.returncode or not image.is_file():
+                        notes.append(f"Page {number}: rasterization failed; text may be missing.")
+                        continue
+                    page_text, page_notes = ocr_image(image, ocr_language)
+                    pages_text[number - 1] = page_text.replace("\f", "\n")
+                    if page_text.strip():
+                        notes.extend(page_notes[1:])
+                        notes.append(f"Page {number} used OCR. Verify quotations against the image.")
+                    if not page_text.strip():
+                        notes.append(f"Page {number}: OCR found no text or failed: {'; '.join(page_notes)}")
+                text = "\f".join(pages_text)
+                notes.append(f"OCR was attempted on up to {max_ocr_pages} pages without extracted text; verify OCR and reading order. Images on pages with a text layer are not OCRed.")
+                if len(empty_pages) > max_ocr_pages:
+                    notes.append(f"{len(empty_pages) - max_ocr_pages} additional pages without text were not OCRed.")
+        except (OSError, subprocess.SubprocessError) as exc:
+            notes.append(f"PDF OCR failed: {exc}")
+    elif empty_pages:
+        notes.append(f"{len(empty_pages)} PDF pages had no extracted text; OCR requires pdftoppm and Tesseract.")
+    if not empty_pages:
+        notes.append("PDF text layer extracted; images on pages with text are not OCRed and may contain additional writing.")
+    return "\f".join(pages_text), metadata, notes
 
 
-def load_input(target: str | None, inline_text: str | None, requested_mode: str) -> tuple[str, str, dict[str, str], list[str]]:
+def load_input(target: str | None, inline_text: str | None, requested_mode: str, ocr_language: str = "eng", max_ocr_pages: int = 20) -> tuple[str, str, dict[str, str], list[str]]:
     """Load input text, resolve mode, and return optional document metadata and notes."""
     if inline_text is not None:
         mode = "prose" if requested_mode == "auto" else requested_mode
@@ -428,11 +644,16 @@ def load_input(target: str | None, inline_text: str | None, requested_mode: str)
         if sys.stdin.isatty() and target is None:
             raise ValueError("Provide a file path, --text, or pipe text via stdin.")
         mode = "prose" if requested_mode == "auto" else requested_mode
-        return sys.stdin.read(), mode, {}, []
+        data = sys.stdin.read(MAX_TEXT_CHARS + 1)
+        if len(data) > MAX_TEXT_CHARS:
+            raise ValueError("Input text exceeds the 2 million character limit")
+        return data, mode, {}, []
 
-    path = Path(target)
+    path = Path(target).absolute()
     if not path.is_file():
         raise FileNotFoundError(f"File not found: {target}")
+    if path.stat().st_size > MAX_INPUT_BYTES:
+        raise ValueError("Input file exceeds the 50 MB limit")
 
     ext = path.suffix.lower()
     mode = requested_mode
@@ -443,21 +664,38 @@ def load_input(target: str | None, inline_text: str | None, requested_mode: str)
         text, meta, notes = load_docx(path)
         return text, mode, meta, notes
     if ext == ".pdf":
-        text, meta, notes = load_pdf(path)
+        text, meta, notes = load_pdf(path, ocr_language, max_ocr_pages)
         return text, mode, meta, notes
-
-    return path.read_text(encoding="utf-8", errors="replace"), mode, {}, []
+    if ext in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}:
+        text, notes = ocr_image(path, ocr_language)
+        return text, mode, {}, notes
+    if ext in {".html", ".htm", ".xhtml"}:
+        return html_text(read_text_file(path)), mode, {}, ["Extracted visible HTML text; CSS-driven visibility and dynamically rendered content are not evaluated."]
+    if ext in {".pptx", ".odt", ".ods", ".odp", ".epub"}:
+        text, notes = load_archive_text(path)
+        return text, mode, {}, notes
+    if ext == ".xlsx":
+        text, notes = load_xlsx(path)
+        return text, mode, {}, notes
+    if ext in {".doc", ".xls", ".ppt", ".rtf"}:
+        text, notes = load_legacy_office(path)
+        return text, mode, {}, notes
+    text_extensions = CODE_EXTENSIONS | {".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".yaml", ".yml", ".rst", ".log", ".tex", ".xml"}
+    if ext not in text_extensions:
+        raise ValueError(f"Unsupported format {ext or '(no extension)'}; convert to a supported format or pass extracted text via stdin.")
+    return read_text_file(path), mode, {}, []
 
 
 def compute_geometry(text: str) -> dict[str, float | int]:
     """Calculate word counts, sentence burstiness (CV), paragraph uniformity, and TTR."""
-    words = re.findall(r"\b[\w'-]+\b", text)
+    text = re.sub(r"[\u064b-\u065f\u0670]", "", text)
+    words = re.findall(r"\b[\w'’-]+\b", text)
     word_count = len(words)
     ttr = round(len({w.lower() for w in words}) / word_count, 3) if word_count else 0.0
 
-    cleaned = re.sub(r"^\s*(?:[-*•]|\d+\.)\s+", "", text, flags=re.MULTILINE)
-    raw_sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n{2,}", cleaned) if s.strip()]
-    sent_lengths = [len(re.findall(r"\b[\w'-]+\b", s)) for s in raw_sentences]
+    cleaned = re.sub(r"^[ \t]*(?:[-*•]|\d+\.)\s+", "", text, flags=re.MULTILINE)
+    raw_sentences = [s.strip() for s in re.split(r"(?<=[.!?۔؟])\s+|\n{2,}", cleaned) if s.strip()]
+    sent_lengths = [len(re.findall(r"\b[\w'’-]+\b", s)) for s in raw_sentences]
     sent_lengths = [n for n in sent_lengths if n >= 2]
 
     sent_count = len(sent_lengths)
@@ -469,8 +707,8 @@ def compute_geometry(text: str) -> dict[str, float | int]:
     else:
         mean_len = std_len = burstiness_cv = 0.0
 
-    paras = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
-    para_lengths = [len(re.findall(r"\b[\w'-]+\b", p)) for p in paras]
+    paras = [p.strip() for p in re.split(r"\n[ \t]*\n", text) if p.strip()]
+    para_lengths = [len(re.findall(r"\b[\w'’-]+\b", p)) for p in paras]
     para_lengths = [n for n in para_lengths if n >= 5]
     para_cv = 0.0
     if len(para_lengths) >= 3:
@@ -490,355 +728,273 @@ def compute_geometry(text: str) -> dict[str, float | int]:
     }
 
 
-def analyze_external_dicts(
-    text: str,
-    mode: str,
-    dicts: ExternalDictionaries,
-    max_examples: int,
-) -> tuple[dict[str, float], list[PatternHit]]:
-    """Run O(W) hash-table matching against the 50k+ external statistical dictionaries."""
-    scores: dict[str, float] = {
-        "kobak_academic": 0.0,
-        "antislop_core_and_phrases": 0.0,
-        "antislop_50k_index": 0.0,
-        "slop_phrases_ngrams": 0.0,
-        "slop_creative_lexicon": 0.0,
-    }
-    hits: list[PatternHit] = []
+TOKEN = re.compile(r"[\w]+(?:['’][\w]+)*")
+BOUNDARY = re.compile(r"\n[ \t]*\n|\f")
+CORE = re.compile(r"\b(?:" + "|".join(map(re.escape, sorted(
+    {term for terms in EXCESS_VOCAB.values() for term in terms}, key=lambda x: (-len(x), x)
+))) + r")\b", re.I)
+
+
+def analyze_external_dicts(text, mode, dicts, max_examples):
+    """Index phrase prefixes once. Retain counts and first offsets only for matches."""
     if not dicts.loaded:
-        return scores, hits
-
-    tokens = _norm_tokens(text)
-    tok_count = len(tokens)
-    if tok_count == 0:
-        return scores, hits
-
-    unigram_counts = Counter(tokens)
-    ngram_counts: dict[int, Counter[tuple[str, ...]]] = {}
-    for n in range(2, min(dicts.max_phrase_len, tok_count) + 1):
-        ngram_counts[n] = Counter(tuple(tokens[i : i + n]) for i in range(tok_count - n + 1))
-
-    content_tokens = [t for t in tokens if t not in STOPWORDS]
-    content_2grams = Counter(tuple(content_tokens[i : i + 2]) for i in range(max(0, len(content_tokens) - 1)))
-    content_3grams = Counter(tuple(content_tokens[i : i + 3]) for i in range(max(0, len(content_tokens) - 2)))
-
-    # 1. Kobak style words
-    kobak_matches = {w: c for w, c in unigram_counts.items() if w in dicts.kobak_style_words}
-    kobak_total = sum(kobak_matches.values())
-    kobak_per_1k = (kobak_total / tok_count) * 1000.0
-    if kobak_matches:
-        top_k = [f"{w} ({c})" for w, c in Counter(kobak_matches).most_common(max_examples)]
-        hits.append(PatternHit("external_kobak", f"Kobak excess style words ({len(kobak_matches)} unique, {kobak_per_1k:.1f}/1k)", kobak_total, top_k))
-    # Normal human prose naturally uses ~10-25/1k of these 407 style words; academic AI spikes well past 45-100+/1k
-    kobak_excess = max(0.0, kobak_per_1k - 28.0)
-    if len(kobak_matches) >= 3 and kobak_excess > 0:
-        mult = 0.55 if mode == "academic" else 0.30
-        scores["kobak_academic"] = min(22.0 if mode == "academic" else 14.0, kobak_excess * mult + max(0, len(kobak_matches) - 4) * 0.9)
-
-    # 2. High-confidence antislop (antislop_core OR antislop_full weight >= 0.65 OR multi-word antislop phrases)
-    hc_hits: Counter[str] = Counter()
-    hc_weight_sum = 0.0
-    for w, c in unigram_counts.items():
-        wt = dicts.antislop_core_unigrams.get(w, 0.0)
-        full_wt = dicts.antislop_full_unigrams.get(w, 0.0)
-        best_wt = max(wt, full_wt if full_wt >= 0.65 else 0.0)
-        if best_wt > 0:
-            hc_hits[w] += c
-            hc_weight_sum += best_wt * c
-
-    for n, n_counter in ngram_counts.items():
-        for ng, c in n_counter.items():
-            wt = max(dicts.antislop_core_phrases.get(ng, 0.0), dicts.antislop_full_phrases.get(ng, 0.0))
-            if wt > 0:
-                phrase_str = " ".join(ng)
-                hc_hits[phrase_str] += c
-                hc_weight_sum += (wt * 1.8) * c
-
-    if hc_hits:
-        top_hc = [f"{k} ({v})" for k, v in hc_hits.most_common(max_examples)]
-        hits.append(PatternHit("external_antislop", f"High-confidence Antislop matches ({len(hc_hits)} unique)", sum(hc_hits.values()), top_hc))
-        hc_density = (hc_weight_sum / tok_count) * 1000.0
-        scores["antislop_core_and_phrases"] = min(22.0, hc_density * 0.45 + max(0, len(hc_hits) - 1) * 1.6)
-
-    # 3. Full 50k Weighted Antislop Index (calibrated baseline subtraction so common words don't trigger FPs)
-    full_hits: Counter[str] = Counter()
-    full_weight_sum = 0.0
-    for w, c in unigram_counts.items():
-        wt = dicts.antislop_full_unigrams.get(w, 0.0)
-        if wt > 0:
-            full_hits[w] += c
-            full_weight_sum += wt * c
-    full_density = (full_weight_sum / tok_count) * 1000.0
-    # In normal human text, ~120-200 weighted units/1k appear across 50k broad words; AI runs much higher
-    if full_hits and full_density > 210.0 and tok_count >= 40:
-        top_full = [f"{k} ({v})" for k, v in full_hits.most_common(max_examples)]
-        hits.append(PatternHit("external_50k", f"Full 50k Antislop weighted index ({full_density:.1f}/1k, {len(full_hits)} unique)", sum(full_hits.values()), top_full))
-        scores["antislop_50k_index"] = min(10.0, (full_density - 210.0) * 0.08)
-
-    # 4. High-precision multi-word slop phrases & stopword-stripped bigrams/trigrams
-    phrase_hits: Counter[str] = Counter()
-    for n, n_counter in ngram_counts.items():
-        for ng, c in n_counter.items():
-            if ng in dicts.slop_phrases_2025:
-                phrase_hits[" ".join(ng)] += c
-    for bg, c in content_2grams.items():
-        if bg in dicts.slop_score_bigrams:
-            phrase_hits[" ".join(bg)] += c
-    for tg, c in content_3grams.items():
-        if tg in dicts.slop_score_trigrams:
-            phrase_hits[" ".join(tg)] += c
-
-    if phrase_hits:
-        top_ph = [f"{k} ({v})" for k, v in phrase_hits.most_common(max_examples)]
-        hits.append(PatternHit("external_phrases", f"Overrepresented AI n-gram phrases ({len(phrase_hits)} unique)", sum(phrase_hits.values()), top_ph))
-        scores["slop_phrases_ngrams"] = min(22.0, len(phrase_hits) * 5.0 + sum(phrase_hits.values()) * 1.5)
-
-    # 5. Creative/ranked slop single words (slop_words_2025 + slop_score_words)
-    creative_hits: Counter[str] = Counter()
-    creative_score_sum = 0.0
-    for w, c in unigram_counts.items():
-        in_2025 = dicts.slop_words_2025.get(w, 0.0)
-        in_ss = 0.55 if w in dicts.slop_score_words else 0.0
-        wt = max(in_2025, in_ss)
-        if wt > 0:
-            creative_hits[w] += c
-            creative_score_sum += wt * c
-
-    creative_density = (creative_score_sum / tok_count) * 1000.0
-    if creative_hits and (mode == "creative" or creative_density > 45.0):
-        top_cr = [f"{k} ({v})" for k, v in creative_hits.most_common(max_examples)]
-        hits.append(PatternHit("external_creative", f"Ranked creative slop lexicon ({len(creative_hits)} unique, {creative_density:.1f}/1k)", sum(creative_hits.values()), top_cr))
-        if mode == "creative":
-            scores["slop_creative_lexicon"] = min(18.0, max(0.0, creative_density - 20.0) * 0.25 + max(0, len(creative_hits) - 2) * 1.4)
-        else:
-            scores["slop_creative_lexicon"] = min(8.0, max(0.0, creative_density - 45.0) * 0.12)
-
-    return scores, hits
-
-
-def analyze_prose(
-    text: str,
-    mode: str,
-    max_examples: int,
-    geo: dict[str, float | int],
-    dicts: ExternalDictionaries,
-) -> tuple[dict[str, float], list[PatternHit]]:
-    """Run built-in lexical, rhetorical, formatting, unicode, and external dictionary checks."""
-    word_count = max(1, int(geo["word_count"]))
-    hits: list[PatternHit] = []
-    subscores: dict[str, float] = {
-        "vocabulary": 0.0,
-        "rhetoric": 0.0,
-        "formatting_artifacts": 0.0,
-        "burstiness": 0.0,
-        "creative_slop": 0.0,
-        "technical_unicode": 0.0,
+        return {}, []
+    terms = dicts.slop_score_bigrams | dicts.slop_score_trigrams | set(dicts.slop_phrases_2025)
+    prefixes = set()
+    for group in (terms, dicts.antislop_core_phrases, dicts.antislop_full_phrases):
+        for key in group:
+            prefixes.update(key[:i] for i in range(1, len(key)))
+    labels = {
+        "external_phrases": "Phrase lists",
+        "external_kobak": "Academic style list",
+        "external_antislop": "Antislop vocabulary and phrases",
+        "external_creative": "Creative vocabulary lists",
     }
+    counts = {k: Counter() for k in labels}
+    first = {}
 
-    # 1. Built-in high-signal excess vocabulary
-    vocab_counter: Counter[str] = Counter()
-    vocab_groups_hit: set[str] = set()
-    for group, terms in EXCESS_VOCAB.items():
-        pat = re.compile(r"\b(?:" + "|".join(re.escape(t) for t in terms) + r")\b", re.IGNORECASE)
-        matches = [m.group(0).lower() for m in pat.finditer(text)]
-        if matches:
-            vocab_groups_hit.add(group)
-            vocab_counter.update(matches)
+    def record(group, key, start, end):
+        counts[group][key] += 1
+        first.setdefault((group, key), (start, end))
 
-    total_vocab = sum(vocab_counter.values())
-    unique_vocab = len(vocab_counter)
-    vocab_per_1k = (total_vocab / word_count) * 1000.0
-    if total_vocab:
-        top_terms = [f"{w} ({c})" for w, c in vocab_counter.most_common(max_examples)]
-        hits.append(PatternHit("vocabulary", f"Core AI lexicon ({unique_vocab} unique, {vocab_per_1k:.1f}/1k words)", total_vocab, top_terms))
-    if word_count >= 25:
-        subscores["vocabulary"] = min(24.0, (vocab_per_1k * 0.40) + (unique_vocab * 1.2) + (len(vocab_groups_hit) * 1.0))
-    else:
-        subscores["vocabulary"] = min(14.0, unique_vocab * 2.5)
+    active, previous = [], 0
+    for m in TOKEN.finditer(text):
+        w = m.group().lower().replace("’", "'")
+        start, end = m.span()
+        if w in dicts.kobak_style_words:
+            record("external_kobak", w, start, end)
+        if w in dicts.antislop_core_unigrams or dicts.antislop_full_unigrams.get(w, 0) >= .65:
+            record("external_antislop", w, start, end)
+        if w in dicts.slop_words_2025 or w in dicts.slop_score_words:
+            record("external_creative", w, start, end)
+        gap = text[previous:start]
+        pending = []
+        if active and gap.isspace() and not BOUNDARY.search(gap):
+            for prefix, pos in active:
+                key = prefix + (w,)
+                if key in terms:
+                    record("external_phrases", " ".join(key), pos, end)
+                if key in dicts.antislop_core_phrases or key in dicts.antislop_full_phrases:
+                    record("external_antislop", " ".join(key), pos, end)
+                if key in prefixes:
+                    pending.append((key, pos))
+        if (w,) in prefixes:
+            pending.append(((w,), start))
+        active, previous = pending, end
 
-    # 2. Rhetorical / syntactic patterns
-    rhetoric_total = 0
-    rhetoric_types = 0
-    for _, label, regex in RHETORIC_PATTERNS:
-        found = list(regex.finditer(text))
-        if found:
-            rhetoric_types += 1
-            rhetoric_total += len(found)
-            examples = [_snippet(text, m.start(), m.end()) for m in found[:max_examples]]
-            hits.append(PatternHit("rhetoric", label, len(found), examples))
-    subscores["rhetoric"] = min(24.0, (rhetoric_types * 3.8) + (rhetoric_total * 1.3))
+    hits = []
+    for group, counter in counts.items():
+        if counter:
+            top = counter.most_common(max_examples)
+            hits.append(PatternHit(group, f"{labels[group]} ({len(counter)} distinct)",
+                                   sum(counter.values()), [f"{k} ({n})" for k, n in top],
+                                   [first[group, k] for k, n in top]))
+    return {}, hits
 
-    # 3. Formatting & chatbot artifacts
-    fmt_points = 0.0
-    inline_bullets = list(re.finditer(r"^\s*(?:[-*•]|\d+\.)\s+\*\*[^*\n]{2,55}(?::\*\*|\*\*:)", text, re.MULTILINE))
-    if inline_bullets:
-        hits.append(PatternHit("formatting", "Inline-header bold bullet lists", len(inline_bullets), [_snippet(text, m.start(), m.end(), 10) for m in inline_bullets[:max_examples]]))
-        fmt_points += min(10.0, len(inline_bullets) * 2.5)
 
-    em_dashes = text.count("—")
-    em_per_1k = (em_dashes / word_count) * 1000.0
-    if em_dashes >= 2 and em_per_1k >= 6.0:
-        hits.append(PatternHit("formatting", f"High em-dash density ({em_per_1k:.1f}/1k words; historical indicator)", em_dashes))
-        fmt_points += min(4.0, em_per_1k * 0.25)
+def discourse_rules(profile):
+    """Generate reviewer cues. Match limited spelling variants without changing offsets."""
+    if profile == "en":
+        return
+    data = json.loads((RESOURCES_DIR / "discourse.json").read_text(encoding="utf-8"))
+    variants = {}
+    for group in ("aaj aj", "mein main me mai men", "ke k kay", "yeh ye",
+                  "daur dor", "nahi nahin nhi", "hai hy he", "mutabiq mutabik",
+                  "akhir aakhir", "ghalat galat"):
+        words = group.split()
+        variants.update(dict.fromkeys(words, "(?:" + "|".join(words) + ")"))
+    for lang in (("ur", "roman-ur") if profile == "mixed" else (profile,)):
+        for name, phrases in data[lang].items():
+            options = []
+            for phrase in phrases:
+                options.append(r"[ \t]+".join(variants.get(w, re.escape(w)) for w in phrase.split()))
+            yield lang + " / " + name, re.compile(r"(?<!\w)(?:" + "|".join(options) + r")(?!\w)", re.I)
 
-    headings = re.findall(r"^\s{0,3}#{1,6}\s+(.+)$", text, re.MULTILINE)
-    title_case_count = 0
-    for h in headings:
-        long_words = [w for w in re.findall(r"[A-Za-z]+", h) if len(w) >= 4]
-        if len(long_words) >= 2 and sum(1 for w in long_words if w[0].isupper()) / len(long_words) >= 0.8:
-            title_case_count += 1
-    if len(headings) >= 2 and title_case_count >= 2:
-        hits.append(PatternHit("formatting", "Title Case headings", title_case_count, headings[:max_examples]))
-        fmt_points += min(4.0, title_case_count * 1.5)
 
-    emoji_lines = re.findall(r"^\s*(?:#{1,6}|[-*•])?\s*[\U0001F300-\U0001FAFF✅🔑🚀💡📌⚠️][^\n]{0,60}", text, re.MULTILINE)
-    if emoji_lines:
-        hits.append(PatternHit("formatting", "Decorative emoji headers/bullets", len(emoji_lines), [e.strip() for e in emoji_lines[:max_examples]]))
-        fmt_points += min(6.0, len(emoji_lines) * 2.0)
+def sentence_pairs(text, limit):
+    """Find lexical overlap within a window of three sentences. Keep original spans."""
+    recent = []
+    examples, spans, total, changed = [], [], 0, 0
+    previous = 0
+    for m in re.finditer(r"(?:[^.!?۔؟\n\f]|\.(?=\d))+[.!?۔؟]*", text):
+        if BOUNDARY.search(text[previous:m.start()]):
+            recent.clear()
+        previous = m.end()
+        if m.end() - m.start() > 1200:
+            recent.clear()
+            continue
+        raw = m.group().strip()
+        if not raw:
+            continue
+        start = m.start() + len(m.group()) - len(m.group().lstrip())
+        span = (start, start + len(raw))
+        words = TOKEN.findall(raw.casefold())
+        terms = {"<number>" if w.isdecimal() else w for w in words}
+        if len(words) >= 5 and len(terms) >= 4:
+            for old, other in reversed(recent):
+                same = len(terms & old)
+                if same >= 4 and same * 4 >= 3 * len(terms | old):
+                    total += 1
+                    left = text[other[0]:other[1]]
+                    qualifiers = r"\d+|\b(?:no|not|never|without|may|might|must|will|نہیں|نہ|nahi|nahin|nhi)\b|n['’]t\b"
+                    if re.findall(qualifiers, left.casefold()) != re.findall(qualifiers, raw.casefold()):
+                        changed += 1
+                    if total <= limit:
+                        for a, b in (other, span):
+                            examples.append(text[a:b][:180])
+                            spans.append((a, min(b, a + 180)))
+                    break
+        recent.append((terms, span))
+        recent = recent[-3:]
+    if total:
+        return PatternHit("sentence_overlap", f"Nearby sentence pairs sharing words ({changed} with different numbers or qualifier matches)",
+                          total, examples, spans)
 
-    leftovers = list(CHATBOT_LEFTOVERS.finditer(text))
-    if leftovers:
-        hits.append(PatternHit("formatting", "Chatbot conversational leftovers", len(leftovers), [_snippet(text, m.start(), m.end()) for m in leftovers[:max_examples]]))
-        fmt_points += min(18.0, len(leftovers) * 9.0)
 
-    subscores["formatting_artifacts"] = min(22.0, fmt_points)
+def analyze_prose(text, mode, max_examples, geo, dicts, profile="en"):
+    hits = []
+    normalized = text.replace("’", "'").replace("‘", "'")
 
-    # 4. Statistical burstiness
-    sent_count = int(geo["sentence_count"])
-    burst_cv = float(geo["burstiness_cv"])
-    if sent_count >= 6 and burst_cv < 0.35:
-        hits.append(PatternHit("burstiness", f"Low sentence-length burstiness (CV={burst_cv:.3f} < 0.35)", 1))
-        subscores["burstiness"] = min(14.0, (0.35 - burst_cv) * 50.0)
-    elif int(geo["paragraph_count"]) >= 4 and float(geo["paragraph_cv"]) < 0.20:
-        hits.append(PatternHit("burstiness", f"Uniform paragraph length (CV={geo['paragraph_cv']:.3f})", 1))
-        subscores["burstiness"] = 5.0
+    def collect(category, label, regex, minimum=1):
+        spans, examples, count = [], [], 0
+        for m in regex.finditer(normalized):
+            if BOUNDARY.search(m.group()):
+                continue
+            count += 1
+            if count <= max_examples:
+                spans.append(m.span())
+                examples.append(text[m.start():m.end()][:180])
+        if count >= minimum:
+            hits.append(PatternHit(category, label, count, examples, spans))
 
-    # 5. Creative writing slop
-    promptonyms = list(CREATIVE_PROMPTONYMS.finditer(text))
-    cliches = list(CREATIVE_CLICHES.finditer(text))
-    if promptonyms:
-        hits.append(PatternHit("creative_slop", "AI creative promptonyms", len(promptonyms), sorted({m.group(0) for m in promptonyms})[:max_examples]))
-    if cliches:
-        hits.append(PatternHit("creative_slop", "Creative writing sensory/atmosphere clichés", len(cliches), [_snippet(text, m.start(), m.end()) for m in cliches[:max_examples]]))
-    creative_raw = (len(promptonyms) * 4.5) + (len(cliches) * 4.0)
-    subscores["creative_slop"] = min(18.0 if mode == "creative" else 10.0, creative_raw)
-
-    # 6. Technical & Unicode signals
-    tech_points = 0.0
+    # Count repeated sentence starts while retaining only bounded examples.
+    starts = re.compile(r"(?:\A[ \t\n]*|(?<=[.!?۔؟])[ \t\n]+|(?<=\n\n)[ \t]*)(\w+(?:[ \t]+\w+){2})")
+    counts = Counter()
+    for m in starts.finditer(normalized):
+        counts[" ".join(m[1].lower().split())] += 1
+    repeated = {key for key, n in counts.most_common(5) if n >= 3}
+    if repeated:
+        spans = {key: [] for key in repeated}
+        for m in starts.finditer(normalized):
+            key = " ".join(m[1].lower().split())
+            if key in repeated and len(spans[key]) < max_examples:
+                spans[key].append(m.span(1))
+        for key in sorted(repeated, key=lambda k: (-counts[k], k)):
+            hits.append(PatternHit("repetition", "Repeated three-word opening", counts[key],
+                                   [text[a:b] for a, b in spans[key]], spans[key]))
+    pair = sentence_pairs(text, max_examples)
+    if pair:
+        hits.append(pair)
+    english = profile in ("en", "mixed")
+    for label, regex in discourse_rules(profile):
+        collect("discourse", label, regex)
+    for _, label, regex in (RHETORIC_PATTERNS if english else ()):
+        collect("rhetoric", label, regex)
+    if english:
+        collect("formatting", "Conversational response phrasing", CHATBOT_LEFTOVERS)
+    collect("formatting", "Bold bullet headings", re.compile(
+        r"^[ \t]*(?:[-*•]|\d+\.)[ \t]+\*\*[^*\n]{2,55}(?::\*\*|\*\*:)", re.M))
+    collect("formatting", "Title case heading openings", re.compile(
+        r"^ {0,3}#{1,6}[ \t]+[A-Z]\w+(?:[ \t]+[A-Z]\w+)+", re.M), 2)
+    collect("formatting", "Emoji at line openings", re.compile(
+        r"^[ \t]*(?:#{1,6}|[-*•])?[ \t]*[\U0001F300-\U0001FAFF✅⚠]", re.M))
+    collect("formatting", "Em dashes", re.compile("—"), 2)
+    collect("technical", "ChatGPT referral parameter", re.compile(r"\butm_source=chatgpt\.com\b", re.I))
     for ch, label in HIDDEN_UNICODE.items():
-        cnt = text.count(ch)
-        if cnt:
-            hits.append(PatternHit("technical", f"Stray/hidden Unicode {label}", cnt))
-            tech_points += min(8.0, 3.0 + cnt * 0.5)
+        collect("technical", label, re.compile(ch))
+    if english and mode == "creative":
+        collect("creative_slop", "Recurring sensory expressions", CREATIVE_CLICHES)
+    if geo["word_count"] >= 80:
+        if geo["sentence_count"] >= 6 and geo["burstiness_cv"] < .35:
+            hits.append(PatternHit("burstiness", "Similar sentence lengths", 1))
+        if geo["paragraph_count"] >= 4 and geo["paragraph_cv"] < .20:
+            hits.append(PatternHit("burstiness", "Similar paragraph lengths", 1))
+    counts, first = Counter(), {}
+    for m in (CORE.finditer(normalized) if english else ()):
+        key = m.group().lower()
+        first.setdefault(key, m.span())
+        counts[key] += 1
+    if counts:
+        top = counts.most_common(max_examples)
+        hits.append(PatternHit("vocabulary", "Core vocabulary list", sum(counts.values()),
+                               [f"{w} ({n})" for w, n in top], [first[w] for w, n in top]))
+    hits.extend(analyze_external_dicts(text, mode, dicts, max_examples)[1])
+    return {}, hits
 
-    utm_hits = list(re.finditer(r"utm_source=chatgpt\.com", text, re.IGNORECASE))
-    if utm_hits:
-        hits.append(PatternHit("technical", "ChatGPT referral tag (utm_source=chatgpt.com)", len(utm_hits), [_snippet(text, m.start(), m.end()) for m in utm_hits[:max_examples]]))
-        tech_points += 15.0
 
-    subscores["technical_unicode"] = min(20.0, tech_points)
-
-    # 7. External 50k+ statistical dictionaries
-    ext_scores, ext_hits = analyze_external_dicts(text, mode, dicts, max_examples)
-    subscores.update(ext_scores)
-    hits.extend(ext_hits)
-
-    return subscores, hits
-
-
-def analyze_code(text: str, max_examples: int) -> tuple[dict[str, float], list[PatternHit]]:
-    """Run code-specific AI-authorship heuristics."""
+def analyze_code(text: str, max_examples: int, python=True, notes=None) -> tuple[dict[str, float], list[PatternHit]]:
     lines = text.splitlines()
     non_empty = [ln for ln in lines if ln.strip()]
-    comment_lines = [ln.strip() for ln in non_empty if ln.strip().startswith(("#", "//", "/*", "*"))]
-    verbose_comments = [
-        ln for ln in comment_lines
-        if re.search(r"\b(?:Initialize|Create|Define|Configure|Iterate|Return|Check if|Helper function to)\s+the\b", ln, re.IGNORECASE)
-    ]
-    generic_ids = re.findall(r"\b(?:data|result|item|temp|flag|manager|payload)\b", text)
-    try_blocks = re.findall(r"\b(?:try\s*:|try\s*\{)\b", text)
+    tree = None
+    if python:
+        try:
+            tree = ast.parse(text)
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            pass
+    if tree is not None:
+        comment_lines = [tok.string for tok in tokenize.generate_tokens(io.StringIO(text).readline)
+                         if tok.type == tokenize.COMMENT and not tok.line[:tok.start[1]].strip()]
+    else:
+        if notes is not None:
+            notes.append("Python structure skipped. Comment matching is approximate.")
+        comment_lines = [ln.strip() for ln in non_empty if ln.strip().startswith(("#", "//", "/*"))]
+    verbose_comments = [ln[:180] for ln in comment_lines if re.search(
+        r"\b(?:Initialize|Create|Define|Configure|Iterate|Return|Check if|Helper function to)\s+the\b", ln, re.I)]
+    generic_ids = [n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id in {"data", "result", "item", "temp", "flag", "manager", "payload"}] if tree else []
+    try_blocks = [n for n in ast.walk(tree) if isinstance(n, (ast.Try, getattr(ast, "TryStar", ast.Try)))] if tree else []
 
     hits: list[PatternHit] = []
-    subscores: dict[str, float] = {
-        "code_comments": 0.0,
-        "code_identifiers": 0.0,
-        "code_boilerplate": 0.0,
-        "technical_unicode": 0.0,
-    }
-
     comment_ratio = len(comment_lines) / max(1, len(non_empty))
     if verbose_comments:
-        hits.append(PatternHit("code", "Obvious/textbook explanatory comments", len(verbose_comments), verbose_comments[:max_examples]))
-        subscores["code_comments"] = min(25.0, len(verbose_comments) * 6.0)
+        hits.append(PatternHit("code", "Step-by-step comments", len(verbose_comments), verbose_comments[:max_examples]))
     elif comment_ratio > 0.30 and len(non_empty) >= 20:
         hits.append(PatternHit("code", f"High comment-to-code ratio ({comment_ratio:.0%})", len(comment_lines)))
-        subscores["code_comments"] = 12.0
 
     id_density = (len(generic_ids) / max(1, len(non_empty))) * 100.0
     if len(generic_ids) >= 6 and id_density >= 15.0:
         hits.append(PatternHit("code", f"High generic identifier density ({id_density:.1f}/100 lines)", len(generic_ids)))
-        subscores["code_identifiers"] = min(20.0, id_density * 0.6)
 
     if len(try_blocks) >= 3 and len(non_empty) < 120:
-        hits.append(PatternHit("code", "Dense defensive try/catch boilerplate", len(try_blocks)))
-        subscores["code_boilerplate"] = min(15.0, len(try_blocks) * 4.0)
+        hits.append(PatternHit("code", "Repeated try/catch blocks", len(try_blocks)))
 
     for ch, label in HIDDEN_UNICODE.items():
         cnt = text.count(ch)
         if cnt:
-            hits.append(PatternHit("technical", f"Stray/hidden Unicode {label}", cnt))
-            subscores["technical_unicode"] += min(10.0, 4.0 + cnt)
+            hits.append(PatternHit("technical", f"Unicode {label}", cnt))
 
-    return subscores, hits
+    return {}, hits
 
 
 def analyze_metadata(metadata: dict[str, str]) -> tuple[float, list[PatternHit]]:
     """Inspect extracted DOCX/PDF metadata for automation or timestamp anomalies."""
     hits: list[PatternHit] = []
-    score = 0.0
     if not metadata:
-        return score, hits
+        return 0.0, hits
 
     for key in ("Producer", "Creator", "Application"):
         val = metadata.get(key, "")
-        if any(gen in val.lower() for gen in SUSPICIOUS_PDF_GENERATORS):
-            hits.append(PatternHit("metadata", f"Automated/programmatic {key}: {val}", 1))
-            score += 10.0
+        if any(gen in val.lower() for gen in DOCUMENT_TOOLS):
+            hits.append(PatternHit("metadata", f"Document tool in {key}", 1))
 
     c_date = metadata.get("CreationDate") or metadata.get("created")
     m_date = metadata.get("ModDate") or metadata.get("modified")
     if c_date and m_date and c_date == m_date:
-        hits.append(PatternHit("metadata", f"Identical creation and modification timestamp ({c_date})", 1))
-        score += 4.0
-    return score, hits
+        hits.append(PatternHit("metadata", f"Identical creation and modification timestamp", 1))
+    return 0.0, hits
 
 
-def calibrate_score(subscores: dict[str, float], active_categories: int, meta_score: float) -> tuple[int, str]:
-    """Compute bounded heuristic score (0-100) requiring multi-category clustering for High."""
-    raw = sum(subscores.values()) + meta_score
-    if active_categories <= 1 and raw > 24:
-        raw = 24.0
-    elif active_categories >= 3:
-        raw += min(12.0, (active_categories - 2) * 4.0)
-
-    score = int(round(max(0.0, min(100.0, raw))))
-    if score >= 75:
-        band = "Very High"
-    elif score >= 50:
-        band = "High"
-    elif score >= 25:
-        band = "Moderate (Mixed / Possibly AI-Edited)"
-    else:
-        band = "Low"
-    return score, band
+def safe_display(value):
+    return "".join(ch if ch.isprintable() and ch not in "<>&\x60" else
+                   f"U+{ord(ch):04X}" for ch in str(value))
 
 
 def format_markdown(report: dict[str, object]) -> str:
     """Render a concise, structured Markdown report."""
     lines = [
         f"## AI Writing Pattern Scan ({report['mode']} mode)",
-        f"- **Heuristic Score:** {report['score']}/100 ({report['likelihood_band']})",
-        f"- **Active Signal Categories:** {report['active_categories']}",
+        f"- **Status:** {report['status']}",
+        f"- **Extraction coverage:** {report['extraction_coverage']}",
+        "- **Interpretation:** Observations only; these patterns do not establish authorship or an AI-use probability.",
     ]
     geo = report["geometry"]
     lines.append(
@@ -848,30 +1004,52 @@ def format_markdown(report: dict[str, object]) -> str:
     dstats = report["dictionary_stats"]
     lines.append(
         f"- **Dictionaries Indexed:** {dstats['total_unique_external_patterns']:,} unique external patterns "
-        f"({dstats['total_raw_external_entries']:,} raw entries across {len(dstats['datasets'])} tables) + "
-        f"{dstats['builtin_rules_count']} built-in rules"
+        f"({dstats['total_raw_external_entries']:,} raw entries across {dstats['source_files']} files)"
     )
     for note in report["notes"]:
-        lines.append(f"- **Note:** {note}")
+        lines.append(f"- **Note:** {safe_display(note)}")
 
     if report["metadata"]:
         meta_str = ", ".join(f"{k}={v}" for k, v in report["metadata"].items())
-        lines.append(f"- **Document Metadata:** {meta_str}")
-
-    lines.append("\n### Sub-Scores")
-    for k, v in report["subscores"].items():
-        lines.append(f"- `{k}`: {v:.1f}")
+        lines.append(f"- **Document Metadata:** {safe_display(meta_str)}")
 
     hits = report["hits"]
     if hits:
-        lines.append("\n### Detected Pattern Evidence")
+        lines.append("\n### Observed patterns")
         for h in hits:
-            ex = f" — Examples: `{' | '.join(h['examples'])}`" if h["examples"] else ""
-            lines.append(f"- **[{h['category']}]** {h['label']} (count={h['count']}){ex}")
+            ex = f" — Examples: `{' | '.join(map(safe_display, h['examples']))}`" if h["examples"] else ""
+            locations = h.get("locations", [])
+            loc = f" — extracted-text lines: {', '.join(str(x['extracted_line']) for x in locations)}" if locations else ""
+            if locations and all('pdf_page' in x for x in locations):
+                loc += f"; PDF pages: {', '.join(str(x['pdf_page']) for x in locations)}"
+            lines.append(f"- **[{h['category']}]** {h['label']} (count={h['count']}){ex}{loc}")
     else:
-        lines.append("\n### Detected Pattern Evidence\n- No notable AI pattern clusters detected.")
+        lines.append("\n### Observed patterns\n- No patterns detected in the extracted text.")
 
     return "\n".join(lines)
+
+
+def location(text, example, start, end, pdf_pages):
+    entry = {"example": example, "extracted_line": text.count("\n", 0, start) + 1,
+             "extracted_offset": start, "extracted_end": end}
+    if pdf_pages:
+        entry["pdf_page"] = text.count("\f", 0, start) + 1
+    return entry
+
+
+def extracted_locations(text, examples, pdf_pages=False):
+    """Compatibility helper for callers without scanner spans."""
+    found, cursors = [], {}
+    for example in examples:
+        candidate = re.sub(r" \(\d+\)$", "", example).strip()
+        if not candidate:
+            continue
+        rx = re.compile(r"(?<!\w)" + re.escape(candidate) + r"(?!\w)", re.I)
+        match = rx.search(text, cursors.get(candidate.lower(), 0))
+        if match:
+            cursors[candidate.lower()] = match.end()
+            found.append(location(text, example, *match.span(), pdf_pages))
+    return found
 
 
 def main() -> int:
@@ -882,68 +1060,117 @@ def main() -> int:
     parser.add_argument("--json", action="store_true", help="Output structured JSON")
     parser.add_argument("--max-examples", type=int, default=5, help="Max example snippets per matched pattern")
     parser.add_argument("--no-external-dicts", action="store_true", help="Disable loading 50k+ dictionaries from resources/")
+    parser.add_argument("--ocr-language", default="eng", help="Tesseract language code(s), e.g. eng or eng+urd; language data must be installed")
+    parser.add_argument("--max-ocr-pages", type=int, default=20, help="Maximum pages without a text layer to OCR in a PDF (1-200; default 20)")
+    parser.add_argument("--language", choices=("en", "ur", "roman-ur", "mixed"), default="en",
+                        help="Editorial phrase lists independent of OCR language")
+    parser.add_argument("--counts-only", action="store_true", help="Omit examples, locations, metadata and metadata observations")
+    parser.add_argument("--include-metadata", action="store_true", help="Include raw document properties, possibly including names")
     args = parser.parse_args()
+    if args.counts_only:
+        args.max_examples = 0
+    if args.target is not None and args.text is not None:
+        parser.error("Choose one input, either a path/stdin or --text")
+    if not 0 <= args.max_examples <= 25:
+        parser.error("--max-examples must be between 0 and 25")
+    if not re.fullmatch(r"[A-Za-z0-9_]+(?:\+[A-Za-z0-9_]+)*", args.ocr_language):
+        parser.error("--ocr-language must be Tesseract language codes separated by +")
+    if not 1 <= args.max_ocr_pages <= 200:
+        parser.error("--max-ocr-pages must be between 1 and 200")
 
     try:
-        text, mode, metadata, notes = load_input(args.target, args.text, args.mode)
+        text, mode, metadata, notes = load_input(args.target, args.text, args.mode, args.ocr_language, args.max_ocr_pages)
+        if len(text) > MAX_TEXT_CHARS:
+            raise ValueError("Extracted text exceeds the 2 million character limit; split the input before scanning")
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    if args.no_external_dicts or mode == "code":
+    if args.no_external_dicts or mode == "code" or args.language in ("ur", "roman-ur"):
         dicts = ExternalDictionaries()
     else:
-        dicts = load_external_dictionaries()
+        try:
+            dicts = load_external_dictionaries()
+        except (OSError, ValueError, TypeError, KeyError, IndexError, ZeroDivisionError) as exc:
+            print(f"Error loading dictionaries: {exc}. Use --no-external-dicts to scan without them.", file=sys.stderr)
+            return 1
         notes.extend(dicts.notes)
 
     geo = compute_geometry(text)
-    if int(geo["word_count"]) == 0 and not metadata:
-        notes.append("Empty text input; nothing to score.")
+    letters = sum(ch.isalpha() for ch in text)
+    if args.language in ("en", "mixed") and letters and sum(ch.isalpha() and not ch.isascii() for ch in text) / letters > 0.15:
+        notes.append("Text contains substantial non-ASCII writing; pattern dictionaries are English-oriented and may miss relevant features. This is not language detection.")
+    if not letters:
+        geo = compute_geometry("")
+    if int(geo["word_count"]) == 0:
+        notes.append("Insufficient text: no words were extracted. Provide readable text or OCR the document.")
     elif 0 < int(geo["word_count"]) < 80:
-        notes.append("Short sample (< 80 words): statistical burstiness and density signals have low reliability.")
+        notes.append("Short sample (under 80 words): statistical burstiness and density signals have low reliability.")
 
+    extension = Path(args.target).suffix.lower() if args.target and args.target != "-" else ""
     if mode == "code":
-        subscores, hits = analyze_code(text, args.max_examples)
+        _, hits = analyze_code(text, args.max_examples, extension in ("", ".py"), notes)
     else:
-        subscores, hits = analyze_prose(text, mode, args.max_examples, geo, dicts)
-
-    meta_score, meta_hits = analyze_metadata(metadata)
-    hits.extend(meta_hits)
-    active_categories = sum(1 for v in subscores.values() if v >= 3.0) + (1 if meta_score > 0 else 0)
-    score, band = calibrate_score(subscores, active_categories, meta_score)
-
-    builtin_rules_count = (
-        sum(len(v) for v in EXCESS_VOCAB.values())
-        + len(RHETORIC_PATTERNS)
-        + len(HIDDEN_UNICODE)
-        + len(SUSPICIOUS_PDF_GENERATORS)
-        + 22  # creative promptonyms/cliches + formatting + code checks
-    )
-
+        try:
+            _, hits = analyze_prose(text, mode, args.max_examples, geo, dicts, args.language)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"Error reading language resources: {exc}", file=sys.stderr)
+            return 1
+        if args.language != "en":
+            notes.append("Urdu and Roman Urdu lists are small editorial aids. Verify regional usage and transliteration.")
+        if any(h.category == "sentence_overlap" for h in hits):
+            notes.append("Overlap counts pairs, with two examples per displayed pair. Compare meaning manually.")
+        if dicts.loaded:
+            notes.append("Vocabulary lists overlap. Never add category counts. Each term shows its first occurrence.")
+    if not args.counts_only:
+        hits.extend(analyze_metadata(metadata)[1])
+    if not args.include_metadata or args.counts_only:
+        metadata = {}
+    direct_text = extension in (CODE_EXTENSIONS | {".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".yaml", ".yml", ".rst", ".log", ".tex", ".xml"}) or not extension
+    coverage = "direct_text" if direct_text else "partial_or_unknown"
+    if direct_text:
+        notes.append("Coverage describes the supplied text only; decoding or prior extraction may have omitted content.")
+    else:
+        notes.append("Extraction coverage is partial or unknown; success does not mean every part of the source was extracted.")
+    rendered_hits = []
+    for hit in hits:
+        item = asdict(hit)
+        spans = item.pop("spans")
+        item["locations"] = [
+            location(text, example, start, end, extension == ".pdf")
+            for example, (start, end) in zip(hit.examples, spans)
+        ]
+        rendered_hits.append(item)
     report = {
         "mode": mode,
-        "score": score,
-        "likelihood_band": band,
-        "active_categories": active_categories,
+        "language_profile": args.language if mode != "code" else None,
+        "status": "ok" if int(geo["word_count"]) else "insufficient_text",
+        "interpretation": "Observations only; no authorship determination or AI-use probability is provided.",
+        "extraction_coverage": coverage,
+        "location_scope": "Lines and offsets refer to extracted text; PDF page numbers are supplied where available. Lines and pages start at 1. Character offsets start at 0 and exclude the end. Aggregates may lack locations.",
         "geometry": geo,
         "dictionary_stats": {
             "external_loaded": dicts.loaded,
             "total_raw_external_entries": dicts.total_raw_entries,
             "total_unique_external_patterns": dicts.total_unique_indexed,
             "datasets": dicts.dataset_counts,
-            "builtin_rules_count": builtin_rules_count,
+            "source_files": sum(key != "kobak_style_indexed" for key in dicts.dataset_counts),
         },
-        "subscores": {k: round(v, 2) for k, v in subscores.items()},
         "metadata": metadata,
-        "hits": [asdict(h) for h in hits],
+        "hits": rendered_hits,
         "notes": notes,
     }
 
+    if not letters:
+        report["hits"] = []
+    if report["hits"] and all(h["category"].startswith("external_") or h["category"] == "vocabulary"
+                              for h in report["hits"]):
+        notes.append("Vocabulary matches only. These are ordinary words or phrases. No independent editorial issue identified by the rules.")
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
         print(format_markdown(report))
-    return 0
+    return 0 if report["status"] == "ok" else 2
 
 
 if __name__ == "__main__":
