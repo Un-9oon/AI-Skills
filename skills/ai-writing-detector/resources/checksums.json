@@ -1,0 +1,11 @@
+{
+  "kobak_excess_words.csv": "f5786f3cc83f9578043aaecf2774c6200cb68b5e774afc3afe40af4eb0cf8285",
+  "antislop_full.json": "46a0ee6bea0a7951761c168faf64e6f6baf53ecd52fa8971a5c0da92a2e8a8c9",
+  "antislop_core.json": "5a3406a56a7f6adcd5eacb90d952fd00b2e8f50f0abfa4b559b1d7e0331e4a37",
+  "slop_words_2025.json": "c5fe819e5127f7784b69cd98ebf8991fd9c87f29831bba02f827ba8653af3fa2",
+  "slop_phrases_2025.json": "0882e3bc1d52388b364a1d1055ca633fc544f390c6bc1cc54cd96f98a8d3e71a",
+  "slop_score_words.json": "eef58c45bbeb19b720f197787a01217965192f990cc5c2a93315dbfdd8fe4204",
+  "slop_score_bigrams.json": "cd837219e10996020fba0108aa142014ff7c95c8c148bddb003b9ccdce905f35",
+  "slop_score_trigrams.json": "ab6ca8a66a14aa440e1a9207cb134da8227e4442de6ec2d94d4f37070de3ef62",
+  "discourse.json": "70e0356b7cd33dbc2bfd8ac3521d352827587ba9a543e1445dc2027b42135931"
+}
