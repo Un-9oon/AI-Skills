@@ -1,4 +1,6 @@
-# Comprehensive AI Writing Pattern Catalog
+# Writing Pattern Catalog
+
+**Interpretation:** These are observations and editorial heuristics, not evidence that can establish authorship. They have not been validated as a classifier; multiple matches do not change that. Many occur in ordinary human writing, across genres and accessibility practices.
 
 This reference organizes the full taxonomy of AI writing indicators drawn from English Wikipedia's *Signs of AI writing* (`WP:AISIGNS`), the Kobak et al. (2024) 14M-paper PubMed excess-vocabulary study, EQ-Bench / Antislop (`sam-paech/antislop-sampler`), creative-writing slop trackers, and technical/forensic detection research.
 
@@ -6,7 +8,7 @@ This reference organizes the full taxonomy of AI writing indicators drawn from E
 
 ## 1. Overused Vocabulary ("AI Lexicon" / Excess Words)
 
-Single words do not prove AI generation; the signal is **unnatural lexical density and clustering** across a passage.
+Single words do not prove AI generation; word frequency and clustering can vary by subject, genre, and writer.
 
 - **Verbs:** *delve (into), underscore, showcase, highlight, foster, leverage, navigate, streamline, garner, embark, elevate, harness, spearhead, illuminate, unveil, resonate, epitomize, align, bolster, revolutionize, reimagine, unpack*
 - **Adjectives:** *crucial, pivotal, intricate, meticulous, comprehensive, multifaceted, robust, holistic, seamless, dynamic, vibrant, paramount, groundbreaking, transformative, commendable, nuanced, notable, game-changing, state-of-the-art, enduring, indelible, cutting-edge, ever-evolving, fast-paced*
