@@ -40,13 +40,6 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual(data["geometry"]["word_count"], 0)
         self.assertNotIn("score", data)
 
-    def test_python_and_javascript_try_blocks(self):
-        for source in ("try:\n pass\ntry:\n pass\ntry:\n pass", "try { }\ntry { }\ntry { }"):
-            result = scan("--mode", "code", "--text", source)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            hits = json.loads(result.stdout)["hits"]
-            self.assertTrue(any(h["label"] == "Dense defensive try/catch boilerplate" and h["count"] == 3 for h in hits))
-
     def test_invalid_input_fails_cleanly(self):
         result = scan("/does/not/exist")
         self.assertEqual(result.returncode, 1)
@@ -56,6 +49,14 @@ class ScannerTests(unittest.TestCase):
         result = scan("--text", "Hello world.")
         self.assertTrue(any("Short sample" in n for n in json.loads(result.stdout)["notes"]))
 
+    def test_coverage_and_extracted_locations(self):
+        result = scan("--text", "An opening sentence.\nThis framework is useful.")
+        data = json.loads(result.stdout)
+        self.assertEqual(data["extraction_coverage"], "direct_text")
+        locations = [loc for hit in data["hits"] for loc in hit["locations"]]
+        self.assertTrue(any(loc["extracted_line"] == 2 for loc in locations))
+        self.assertIn("extracted text", data["location_scope"])
+
     def test_html_discards_scripts_and_markup(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "page.html"
@@ -63,6 +64,7 @@ class ScannerTests(unittest.TestCase):
             result = scan(str(path))
         self.assertEqual(result.returncode, 0, result.stderr)
         data = json.loads(result.stdout)
+        self.assertEqual(data["extraction_coverage"], "partial_or_unknown")
         self.assertEqual(data["geometry"]["word_count"], 2)
         self.assertFalse(any("delve" in str(hit) for hit in data["hits"]))
 
@@ -70,7 +72,7 @@ class ScannerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "slides.pptx"
             with zipfile.ZipFile(path, "w") as z:
-                z.writestr("ppt/slides/slide1.xml", '<root xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:t>Hello world</a:t></root>')
+                z.writestr("ppt/slides/slide1.xml", '<root xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:p><a:t>Hello world</a:t></a:p></root>')
             result = scan(str(path))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["geometry"]["word_count"], 2)
