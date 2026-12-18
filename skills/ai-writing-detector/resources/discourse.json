@@ -1,0 +1,14 @@
+{
+  "ur": {
+    "General opening": ["آج کے دور میں", "آج کی دنیا میں", "موجودہ دور میں", "اس جدید دور میں", "آج کل کے دور میں"],
+    "Emphasis": ["یہ بات قابل ذکر ہے", "یہ بات قابلِ ذکر ہے", "یہ کہنا غلط نہیں ہوگا", "یہ بات اہم ہے کہ", "اس میں کوئی شک نہیں"],
+    "Summary": ["آخر میں", "مختصر یہ کہ", "خلاصہ یہ ہے کہ", "مجموعی طور پر", "نتیجہ یہ ہے کہ"],
+    "Attribution to verify": ["ماہرین کے مطابق", "تحقیق سے پتہ چلتا ہے", "تحقیق سے پتا چلتا ہے", "بعض لوگوں کا خیال ہے"]
+  },
+  "roman-ur": {
+    "General opening": ["aaj ke daur mein", "aj k dor me", "aaj ke dor mein", "aaj ki duniya mein", "aaj kal ke daur mein"],
+    "Emphasis": ["yeh baat qabil e zikar hai", "ye kehna ghalat nahi hoga", "yeh kehna galat nahin hoga", "is mein koi shak nahi", "ye baat aham hai ke"],
+    "Summary": ["akhir mein", "aakhir mein", "mukhtasar yeh ke", "khulasa ye hai ke", "majmooi tor par", "natija ye hai ke"],
+    "Attribution to verify": ["mahreen ke mutabiq", "mahireen k mutabiq", "tehqeeq se pata chalta hai", "kuch logon ka khayal hai"]
+  }
+}
