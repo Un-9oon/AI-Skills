@@ -24,7 +24,7 @@ Audit text, documents, and code for statistical, lexical, rhetorical, structural
 
 ### 1. Collect Input & Context
 Identify what is being evaluated and gather context before scanning:
-- **Target:** Pasted text or file path(s) (`.txt`, `.md`, `.docx`, `.pdf`, or source code).
+- **Target:** Pasted text or supported local file path(s). See the repository README for formats and optional dependencies. For URLs, obtain the page text or save the page locally first.
 - **Genre / Mode:** `prose`, `academic`, `creative`, `code`, or `auto`.
 - **Baseline (optional):** Ask for or inspect any known human-written sample by the same author to detect abrupt tone, vocabulary, or formatting shifts.
 
@@ -44,7 +44,7 @@ python3 ~/.gemini/config/skills/ai-writing-detector/scripts/scan_ai_patterns.py 
   ```bash
   python3 ~/.gemini/config/skills/ai-writing-detector/scripts/update_dictionaries.py
   ```
-- For `.pdf` files without `pdftotext` installed, the script still extracts PDF metadata (`/Producer`, `/Creator`, timestamps); prompt the user to paste the body text if text extraction is unavailable.
+- PDFs use Poppler text extraction and can fall back to Tesseract OCR for the first 20 pages when no text layer is found. Images use Tesseract; XLSX needs openpyxl; legacy Office formats need LibreOffice. OCR, conversion, embedded images, and dynamic HTML can omit content. If no text is extracted, request readable text or an OCR version.
 
 ### 3. Perform Qualitative Pattern Audit
 Read [pattern-catalog.md](./references/pattern-catalog.md) for detailed definitions, then evaluate signals that regex and n-gram hashing cannot reliably judge alone:
